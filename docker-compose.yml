@@ -1,0 +1,147 @@
+# Real-time сервис скоринга фрода (ML Ops ДЗ №2).
+#
+# Поднимает в одной сети:
+#   kafka         — брокер (KRaft-режим, без Zookeeper). Топики: transactions, scores
+#   kafka-ui      — веб-интерфейс для просмотра топиков (http://localhost:8080)
+#   postgres      — БД + витрина scores (создаётся из postgres/init.sql)
+#   scoring-service — Kafka(transactions) -> препроцессинг -> CatBoost -> Kafka(scores)
+#   sink-service  — Kafka(scores) -> Postgres
+#   ui            — Streamlit: имитация потока + просмотр результатов (http://localhost:8501)
+#
+# Значения логина/паролей демо-уровня заданы прямо здесь, чтобы
+# `docker compose up --build` работал без какой-либо доп.настройки.
+
+name: realtime-fraud-detector
+
+services:
+  # --- Брокер сообщений (KRaft, одиночный узел) ------------------------------
+  kafka:
+    image: apache/kafka:3.7.1
+    container_name: rfd-kafka
+    ports:
+      - "29092:29092"   # доступ к Kafka с хоста (для отладки), внутри сети — kafka:9092
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093,EXTERNAL://0.0.0.0:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,EXTERNAL://localhost:29092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    networks: [fraudnet]
+
+  # --- Веб-интерфейс Kafka (просмотр топиков/сообщений) ----------------------
+  kafka-ui:
+    image: provectuslabs/kafka-ui:v0.7.2
+    container_name: rfd-kafka-ui
+    ports:
+      - "8080:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+      DYNAMIC_CONFIG_ENABLED: "true"
+    depends_on:
+      kafka:
+        condition: service_healthy
+    networks: [fraudnet]
+
+  # --- База данных + витрина -------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    container_name: rfd-postgres
+    ports:
+      - "5432:5432"   # для внешней инспекции (psql/DBeaver), внутри сети — postgres:5432
+    environment:
+      POSTGRES_DB: fraud
+      POSTGRES_USER: fraud
+      POSTGRES_PASSWORD: fraud
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U fraud -d fraud"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks: [fraudnet]
+
+  # --- Сервис скоринга: transactions -> препроц -> CatBoost -> scores --------
+  scoring-service:
+    build: ./scoring-service
+    container_name: rfd-scoring
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_TRANSACTIONS_TOPIC: transactions
+      KAFKA_SCORES_TOPIC: scores
+      KAFKA_GROUP_ID: scoring-service
+    depends_on:
+      kafka:
+        condition: service_healthy
+    restart: unless-stopped
+    networks: [fraudnet]
+
+  # --- Sink-сервис: scores -> Postgres ---------------------------------------
+  sink-service:
+    build: ./sink-service
+    container_name: rfd-sink
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_SCORES_TOPIC: scores
+      KAFKA_GROUP_ID: sink-service
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: fraud
+      POSTGRES_USER: fraud
+      POSTGRES_PASSWORD: fraud
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+    networks: [fraudnet]
+
+  # --- UI: имитация потока в Kafka + просмотр результатов из Postgres ---------
+  ui:
+    build: ./ui
+    container_name: rfd-ui
+    ports:
+      - "8501:8501"
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_TRANSACTIONS_TOPIC: transactions
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: fraud
+      POSTGRES_USER: fraud
+      POSTGRES_PASSWORD: fraud
+      DATA_PATH: /app/data/sample_test.csv
+    volumes:
+      - ./data:/app/data:ro
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+    networks: [fraudnet]
+
+volumes:
+  pgdata:
+
+networks:
+  fraudnet:
+    driver: bridge

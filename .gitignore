@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv*/
+.ipynb_checkpoints/
+
+# Логи
+*.log
+logs/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Локальный .env (демо-значения заданы в docker-compose.yml; .env.example коммитим)
+.env
+
+# Большие CSV соревнования НЕ коммитим — в репозитории только data/sample_test.csv.
+/test.csv
+/train.csv
+*.csv.zip
+
+# CatBoost логи обучения
+catboost_info/
+
+# ВАЖНО: scoring-service/models/ (model.cbm, preproc.joblib) и
+# data/sample_test.csv НЕ игнорируются — они нужны для работы из коробки.
